@@ -5,7 +5,10 @@ import re
 import json
 import requests
 import datetime
+import pathlib
+import shutil
 import zipfile
+import pdfplumber
 from download_gmail import download_gmail_attachments
 
 HUBSPOT_TOKEN = os.environ.get("HUBSPOT_APP_TOKEN")
@@ -15,11 +18,13 @@ PUBLIC_DIR = "public_part_emails"
 os.makedirs(PUBLIC_DIR, exist_ok=True)
 EVENTS_DIR = "events_emails"
 os.makedirs(EVENTS_DIR, exist_ok=True)
+# staging for emails that might be notices redistributed by the applicant
+CANDIDATE_DIR = "candidate_emails"
 
 # date from when to find emails
 cuttoff_year = 2026
 cuttoff_month = 11
-cuttoff_day = 3
+cuttoff_day = 15
 
 url = "https://api.hubapi.com/crm/v3/objects/emails"
 
@@ -29,30 +34,36 @@ headers = {
 }
 
 CACHE_FILE = "email_subject.json"
+# email ID -> hs_timestamp, for notices without their own closing date
+RECEIVED_CACHE_FILE = "email_received.json"
+# candidate emails already checked and rejected, so they aren't downloaded every run
+REJECTED_CACHE_FILE = "rejected_emails.json"
+# a City land use case ID or a City email (the case officer) in the email or its pdfs
+CITY_NOTICE_RE = re.compile(r"\b1500\d{6}\b|capetown\.gov\.za", re.IGNORECASE)
 
 # city events without an event permit code (e.g. "Notice | Festive Lights Switch-On 2026")
 EVENT_KEYWORDS = ("festive lights",)
 
 
-def load_cache():
+def load_cache(cache_file=CACHE_FILE):
     """Load previously generated texts"""
     try:
-        if os.path.exists(CACHE_FILE):
-            with open(CACHE_FILE, "r") as f:
+        if os.path.exists(cache_file):
+            with open(cache_file, "r") as f:
                 return json.load(f)
     except:
         pass
     return {}
 
 
-def save_cache(cache):
+def save_cache(cache, cache_file=CACHE_FILE):
     """Save the texts"""
-    with open(CACHE_FILE, "w") as f:
+    with open(cache_file, "w") as f:
         json.dump(cache, f, indent=2)
 
 
-def list_emails():
-    """Use hubspot api to find emails matching filters"""
+def fetch_emails():
+    """All hubspot emails since the cutoff, newest first"""
     emails = []
     cutoff = datetime.datetime(
         cuttoff_year, cuttoff_month, cuttoff_day, tzinfo=datetime.timezone.utc
@@ -83,6 +94,7 @@ def list_emails():
                 "hs_timestamp",
                 "hs_attachment_ids",
                 "hs_email_to_email",
+                "hs_email_cc_email",
                 "hs_email_html",
             ],  # properties set data to return
             "sorts": [{"propertyName": "hs_timestamp", "direction": "DESCENDING"}],
@@ -106,76 +118,168 @@ def list_emails():
         # next page
         after = data["paging"]["next"]["after"]
 
-    # further filter emails to match on subject
-    for email in emails:
+    return emails
+
+
+FORWARD_RE = re.compile(r"^\s*(?:(?:fwd?|fw)\s*:\s*)+", re.IGNORECASE)
+
+
+def is_forward(subject):
+    return "fwd" in subject.lower() or "fw:" in subject.lower()
+
+
+def is_excluded(subject, allow_forward=False):
+    """Subjects that are never notices"""
+    return bool(
+        (is_forward(subject) and not allow_forward)
+        or re.search(r"\bre\s*:", subject, re.IGNORECASE)
+        or "automatic reply" in subject.lower()
+        or "panel application" in subject.lower()
+        or subject.lower().startswith("form")
+        or "membership form" in subject.lower()
+        or "[cibra.co.za]" in subject
+        or "Sucuri Alert" in subject
+        or "Weekly WP Mail SMTP Summary" in subject
+        or "[Cape Town City Bowl Ratepayers' and Residents' Association (CIBRA)]" in subject
+        or "Notice of Payment" in subject
+        # objections sent by CIBRA or residents, including "Notice of No Objection"
+        or "objection" in subject.lower()
+        or "ignore" in subject.lower()
+        or re.search(r"\btest\b", subject, re.IGNORECASE)
+        or "afrihost" in subject.lower()
+        or "survey" in subject.lower()
+        or "report domain" in subject.lower()
+        or "web service" in subject.lower()
+        or "clientzone" in subject.lower()
+        or "heritage portal" in subject.lower()
+        or "out for comment" in subject.lower()
+        or subject.lower().startswith("recall:")
+    )
+
+
+def classify(subject):
+    """Local dir to download an email into, or None if the subject doesn't match"""
+    subject = subject.strip()
+    if is_excluded(subject):
+        return None
+
+    # permit code: "EO26-1386", "EO26 - 1386", or "EO26 - " with the number missing
+    if re.search(r"\bE[A-Z]?\d{2}\s*-", subject) or any(k in subject.lower() for k in EVENT_KEYWORDS):
+        return EVENTS_DIR
+
+    is_land_use = re.search(r"erf\s+\d+|case\s+\d+|land\s+use", subject, re.IGNORECASE)
+    if (subject.lower().startswith("public notice") and not is_land_use) or (re.search(r"public\s+participation|consultation", subject, re.IGNORECASE) or re.search(r"W77|WCP", subject, re.IGNORECASE) or re.search(r"(?=.*HIA)(?=.*comment)", subject, re.IGNORECASE) or ("public auction" in subject.lower()) or ("have your say" in subject.lower())):
+        return PUBLIC_DIR
+
+    has_notice = re.search(r"notice", subject, re.IGNORECASE)
+    has_erf = re.search(r"erf\s+\d+", subject, re.IGNORECASE)
+    has_case = re.search(r"case\s+\d+", subject, re.IGNORECASE)
+    has_land_use = re.search(r"land\s+use", subject, re.IGNORECASE)
+    if has_notice or has_land_use or (has_erf and has_case):
+        return NOTICE_DIR
+    return None
+
+
+def is_candidate(subject):
+    """Subjects that might be a City notice redistributed by the applicant's architect, either
+    in their own email ("Erf 1111, 13 Ludlow Road, Vredehoek") or forwarded ("FW: ..."):
+    only the content can tell"""
+    if is_forward(subject):
+        stripped = FORWARD_RE.sub("", subject)
+        return (not is_excluded(subject, allow_forward=True)
+                # "notice" alone also matches forwarded traffic/event notices
+                and re.search(r"\berf\s+\d+|\bcase\s+(?:id\s*:?\s*)?\d+", stripped, re.IGNORECASE))
+    return not is_excluded(subject) and not classify(subject) and re.search(r"\berf\s+\d+", subject, re.IGNORECASE)
+
+
+def known_case_ids():
+    """Case IDs in the subjects of notices already downloaded"""
+    subjects = load_cache()
+    return {
+        case_id
+        for email_id in os.listdir(NOTICE_DIR)
+        for case_id in re.findall(r"\b1500\d{6}\b", subjects.get(email_id, ""))
+    }
+
+
+def has_city_notice(email_dir, email_text):
+    if CITY_NOTICE_RE.search(email_text or ""):
+        return True
+    for pdf_file in pathlib.Path(email_dir).glob("*.pdf"):
+        try:
+            with pdfplumber.open(pdf_file) as pdf:
+                text = "\n".join((page.extract_text() or "") for page in pdf.pages[:3])
+        except Exception as e:
+            print(f"{pdf_file}: WARNING - could not read pdf: {e}")
+            continue
+        if CITY_NOTICE_RE.search(text):
+            return True
+    return False
+
+
+def check_candidate(email, subject):
+    """Download a candidate email and move it to the noticeboard if it holds a City notice"""
+    email_id = email["id"]
+    rejected = load_cache(REJECTED_CACHE_FILE)
+    if email_id in rejected or os.path.exists(os.path.join(NOTICE_DIR, email_id)):
+        return
+
+    extract_urls(email, CANDIDATE_DIR)
+    email_dir = os.path.join(CANDIDATE_DIR, email_id)
+    props = email["properties"]
+    email_text = props.get("hs_email_text") or props.get("hs_email_html") or ""
+    # forwards of a notice we already got straight from the City
+    duplicate = set(re.findall(r"\b1500\d{6}\b", f"{subject}\n{email_text}")) & known_case_ids()
+    if not duplicate and has_city_notice(email_dir, email_text):
+        print(f"redistributed City notice: {subject}")
+        subjects = load_cache()
+        subjects[email_id] = subject
+        save_cache(subjects)
+        save_received(email)
+        shutil.move(email_dir, os.path.join(NOTICE_DIR, email_id))
+    else:
+        rejected[email_id] = subject
+        save_cache(rejected, REJECTED_CACHE_FILE)
+        shutil.rmtree(email_dir, ignore_errors=True)
+
+
+def is_panel(email):
+    """Emails to the CIBRA panel are heritage/architecture reviews, never City notices"""
+    props = email["properties"]
+    recipients = f"{props.get('hs_email_to_email') or ''};{props.get('hs_email_cc_email') or ''}"
+    return "panel@cibra.co.za" in recipients.lower()
+
+
+def list_emails():
+    """Use hubspot api to find emails matching filters"""
+    for email in fetch_emails():
+        if is_panel(email):
+            continue
+        subject = (email["properties"].get("hs_email_subject") or "").strip()
+        directory = classify(subject)
+        if directory:
+            download_email(email, subject, directory)
+        elif is_candidate(subject):
+            try:
+                check_candidate(email, subject)
+            except Exception as e:
+                print(f"Error checking {subject}: {e}")
+
+
+def list_skipped():
+    """Dry run: print the subjects since the cutoff that list_emails ignores"""
+    for email in fetch_emails():
         props = email["properties"]
-        subject = props.get("hs_email_subject", "") or ""
-        subject = subject.strip()
-        reciever = props.get("hs_email_to_email")
-        sender = props.get("hs_email_sender_email") or ""
+        subject = (props.get("hs_email_subject") or "").strip()
+        if not is_panel(email) and not classify(subject):
+            flag = "  [checked for a City notice]" if is_candidate(subject) else ""
+            print(f"{props['hs_timestamp'][:10]}  {email['id']}  {subject}{flag}")
 
-        if (
-            "fwd" in subject.lower()
-            or "fw:" in subject.lower()
-            or "re:" in subject.lower()
-            or "automatic reply" in subject.lower()
-            or "panel application" in subject.lower()
-            or subject.lower().startswith("form")
-            or "membership form" in subject.lower()
-            or "[cibra.co.za]" in subject
-            or "Sucuri Alert" in subject
-            or "Weekly WP Mail SMTP Summary" in subject
-            or "[Cape Town City Bowl Ratepayers' and Residents' Association (CIBRA)]" in subject
-            or "Notice of Payment" in subject
-            or "no objection" in subject.lower()
-            or "ignore" in subject.lower()
-            or "test" in subject.lower()
-            or "afrihost" in subject.lower()
-            or "survey" in subject.lower()
-            or "report domain" in subject.lower()
-            or "web service" in subject.lower()
-            or "clientzone" in subject.lower()
-            or "heritage portal" in subject.lower()
-            or "out for comment" in subject.lower()
-            or subject.lower().startswith("recall:")
-        ):
-            # if not (
-            #     "fwd" in subject.lower()
-            #     or "fw:" in subject.lower()
-            #     or "re:" in subject.lower()
-            #     or "Automatic reply" in subject.lower()
-            # ):
-            #     print(f"skipping {subject}")
-            continue
 
-        # hs_email_sender_email is forwarding email
-        # if "capetown.gov.za" not in sender.lower():
-        #     print(f"skipping sender: {sender}, subject: {subject}")
-        #     continue
-
-        # export events
-        if re.search(r"E[A-Z]?\d+-\d+\b", subject) or any(k in subject.lower() for k in EVENT_KEYWORDS):
-            download_email(email, subject, EVENTS_DIR)
-            continue
-
-        is_land_use = re.search(r"erf\s+\d+|case\s+\d+|land\s+use", subject, re.IGNORECASE)
-
-        # public participation emails
-        if (subject.lower().startswith("public notice") and not is_land_use) or (re.search(r"public\s+participation|consultation", subject, re.IGNORECASE) or re.search(r"W77|WCP", subject, re.IGNORECASE) or re.search(r"(?=.*HIA)(?=.*comment)", subject, re.IGNORECASE) or ("public auction" in subject.lower()) or ("have your say" in subject.lower())):
-            download_email(email, subject, PUBLIC_DIR)
-            continue
-
-        # city notice emails for noticeboard
-        has_notice = re.search(r"notice", subject, re.IGNORECASE)
-        has_erf = re.search(r"erf\s+\d+", subject, re.IGNORECASE)
-        has_case = re.search(r"case\s+\d+", subject, re.IGNORECASE)
-        has_land_use = re.search(r"land\s+use", subject, re.IGNORECASE)
-        if not (has_notice or has_land_use or (has_erf and has_case)):
-            # print(f"\t\t\tskipping: {subject}")
-            continue
-
-        download_email(email, subject, NOTICE_DIR)
-        # print(f"Matched Email {email["id"]}:\t{subject}")
+def save_received(email):
+    received = load_cache(RECEIVED_CACHE_FILE)
+    received[email["id"]] = email["properties"]["hs_timestamp"]
+    save_cache(received, RECEIVED_CACHE_FILE)
 
 
 def download_email(email, subject, directory):
@@ -185,6 +289,7 @@ def download_email(email, subject, directory):
     subjects_list = load_cache()
     subjects_list[email["id"]] = subject
     save_cache(subjects_list)
+    save_received(email)
 
     try:
         # download the attachments

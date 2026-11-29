@@ -10,7 +10,7 @@ from ai_extract_address import ai_extract_address
 from datetime import datetime, timedelta
 import signal
 import shutil
-from download_emails import CACHE_FILE
+from download_emails import CACHE_FILE, RECEIVED_CACHE_FILE
 
 # Regex patterns
 address_pattern = re.compile(
@@ -88,7 +88,9 @@ def process_documents(path):
                     "title": title,
                     "description": description,
                     "closing_date": closing_date,
-                    "file_link": file_link
+                    "file_link": file_link,
+                    "case_id": extract_case_id(path),
+                    "email_id": os.path.basename(os.path.normpath(path)),
                 })
                 print(f"{path}/{pdf_file.name}:")
                 print(f"    Title:       {title}")
@@ -143,7 +145,9 @@ def process_documents(path):
                     "title": title,
                     "description": description,
                     "closing_date": closing_date,
-                    "file_link": file_link
+                    "file_link": file_link,
+                    "case_id": extract_case_id(path),
+                    "email_id": os.path.basename(os.path.normpath(path)),
                 })
                 print(f"{path}/{pdf_file.name}:")
                 print(f"    Title:       {title}")
@@ -160,8 +164,12 @@ def process_documents(path):
 
 def not_a_notice(documents_path):
     """Reason to skip emails that match the notice subjects but aren't new applications, or ''."""
-    if any("cibra_signed" in f.name.lower() for f in documents_path.iterdir()):
+    names = [f.name.lower() for f in documents_path.iterdir()]
+    if any("cibra_signed" in n for n in names):
         return "CIBRA's own signed comment/objection"
+    # City notices come with a blank "Comment_Objection_Form", objection letters are named as such
+    if any("objection" in n and "objection_form" not in n for n in names):
+        return "objection letter"
     body = documents_path / "body.txt"
     if body.exists() and "submitted to the MPT Secretariat" in body.read_text(errors="ignore"):
         return "MPT courtesy notification"
@@ -251,6 +259,13 @@ def process_subject_fallback(path):
         or extract_closing_date_from_text(body)
         or extract_latest_date_from_pdfs(path)
     )
+    # City "Notice of No Objection" forms (redistributed by the architect) have no closing date:
+    # the 30-day comment period only starts if the City is asked to formally advertise.
+    # Give them received + 30 days so they expire; they're kept off the map by hand.
+    no_objection_purpose = notice_of_no_objection(path) if not closing_date else None
+    if no_objection_purpose is not None:
+        closing_date = camel_case_word((received_date(path) + timedelta(days=30)).strftime("%d %B %Y"))
+
     if delete_if_expired(path, closing_date):
         return []
 
@@ -264,7 +279,10 @@ def process_subject_fallback(path):
         title = title[:100]
 
     # description: use the subject for context
-    description = subject.removeprefix("W77 | ").strip()
+    description = re.sub(r"^\s*(?:(?:fwd?|fw)\s*:\s*)+", "", subject, flags=re.IGNORECASE)
+    description = description.removeprefix("W77 | ").strip()
+    if no_objection_purpose is not None:
+        description = f"NOTICE OF NO OBJECTION: {no_objection_purpose or description}"
 
     # prefer a participation website link from the body; otherwise upload any real attachments
     website = extract_website_link(body)
@@ -284,6 +302,9 @@ def process_subject_fallback(path):
         "description": description,
         "closing_date": closing_date,
         "file_link": file_link,
+        "case_id": extract_case_id(path),
+        "email_id": os.path.basename(os.path.normpath(path)),
+        "from_subject": True,
     })
     print(f"\n{subject}:")
     print(f"    Title:       {title}")
@@ -314,6 +335,63 @@ def _latest_date(text):
         if latest is None or date > latest:
             latest = date
     return latest
+
+
+CASE_ID_RE = re.compile(r"\b1500\d{6}\b")
+
+
+def extract_case_id(path):
+    """City land use case ID from the subject, the pdfs or the body, or ''."""
+    match = CASE_ID_RE.search(get_email_subject(path) or "")
+    if match:
+        return match.group()
+    # notice-like pdfs first, the case ID is on the notice
+    pdf_files = sorted(Path(path).glob("*.pdf"), key=lambda f: "notice" not in f.name.lower())
+    for pdf_file in pdf_files:
+        try:
+            with pdfplumber.open(pdf_file) as pdf:
+                text = "\n".join((page.extract_text() or "") for page in pdf.pages[:3])
+        except Exception:
+            continue
+        if match := CASE_ID_RE.search(text):
+            return match.group()
+    match = CASE_ID_RE.search(read_email_body(path) or "")
+    return match.group() if match else ""
+
+
+def received_date(path):
+    """When the email was received, falling back to when it was downloaded"""
+    email_id = os.path.basename(os.path.normpath(path))
+    try:
+        with open(RECEIVED_CACHE_FILE) as f:
+            timestamp = json.load(f)[email_id]
+        return datetime.fromisoformat(timestamp.replace("Z", "+00:00")).replace(tzinfo=None)
+    except (OSError, KeyError, ValueError):
+        return datetime.fromtimestamp(os.path.getmtime(path))
+
+
+def notice_of_no_objection(path):
+    """Purpose text ('' if not found) if the email holds a City Notice of No Objection form, else None"""
+    for pdf_file in Path(path).glob("*.pdf"):
+        try:
+            with pdfplumber.open(pdf_file) as pdf:
+                if not pdf.pages:
+                    continue
+                page = pdf.pages[0]
+                text = page.extract_text() or ""
+                # only the filled-in fields are text, the form itself needs OCR
+                if "NOTICE OF NO OBJECTION" not in text.upper() and CASE_ID_RE.search(text):
+                    import pytesseract
+                    text = pytesseract.image_to_string(page.to_image(resolution=200).original)
+        except Exception as e:
+            print(f"{pdf_file}: WARNING - could not check for a notice of no objection: {e}")
+            continue
+        if "NOTICE OF NO OBJECTION" in text.upper():
+            match = re.search(r"land use proposal[^\n]*\n(.*?)(?:The following applications|DECLARATION)",
+                              text, re.IGNORECASE | re.DOTALL)
+            purpose = re.sub(r"\s+", " ", match.group(1)).strip(" |") if match else ""
+            return purpose
+    return None
 
 
 def extract_closing_date_from_text(text):
@@ -744,6 +822,20 @@ def camel_case_word(words):
     return ' '.join(w.capitalize() for w in words.lower().split())
 
 
+def dedup_by_case_id(items):
+    """Keep one entry per City case ID, preferring one parsed from the notice pdf over a subject fallback,
+    then the newest email (the City resends notices as "Update & clarification on ...")"""
+    kept, seen = [], set()
+    for item in sorted(items, key=lambda i: (i.get("from_subject", False), -int(i["email_id"]))):
+        case_id = item.get("case_id")
+        if case_id and case_id in seen:
+            print(f"duplicate case {case_id} - skipping: {item['filename']}")
+            continue
+        seen.add(case_id)
+        kept.append(item)
+    return kept
+
+
 def process_all_attachments(directory):
     """ loop through the emails in the directory and extract the information from the files """
 
@@ -754,5 +846,6 @@ def process_all_attachments(directory):
             result = process_documents(full_path)
             data.extend(result)
 
+    data = dedup_by_case_id(data)
     print(f"Got {len(data)} {directory} items")
     return data

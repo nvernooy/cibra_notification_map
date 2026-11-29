@@ -180,6 +180,10 @@ def export_to_map_csv(filename, document_data):
 
     csv_filename = f"{filename}_{date.today().isoformat()}.csv"
     csv_headers = ["Address", "Title", "Description", "Closing Date", "View Application"]
+    # land use notices only, events have no case number
+    with_case_id = any("case_id" in item for item in document_data)
+    if with_case_id:
+        csv_headers.append("Case Number")
 
     with open(csv_filename, "w", encoding="utf-8", newline="") as f:
         writer = csv.writer(f)
@@ -190,12 +194,15 @@ def export_to_map_csv(filename, document_data):
                 print("ERROR no address", item)
                 continue
 
-            writer.writerow([
+            row = [
                 item.get("address", ""),
                 item.get("title", ""),
                 normalise_case(item.get("description", "")),
                 item.get("closing_date", ""),
                 item.get("file_link", ""),
-            ])
+            ]
+            if with_case_id:
+                row.append(item.get("case_id", ""))
+            writer.writerow(row)
 
     print(f"Map data saved to {csv_filename}")
