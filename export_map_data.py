@@ -2,11 +2,12 @@
 
 import csv
 import zipfile
-from datetime import date
+from datetime import date, datetime, timedelta
 from pathlib import Path
 import re
 from xml.sax.saxutils import escape
 
+_DATE_RE = re.compile(r"(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]+)(?:\s+(\d{4}))?")
 _SMALL_WORDS = {"a", "an", "and", "at", "by", "for", "in", "of", "on", "or", "the", "to"}
 
 
@@ -175,6 +176,23 @@ def export_to_kmz(notice_data, public_data, events_data):
     return notice_kmz, public_kmz, events_kmz
 
 
+def _date_sort_key(item):
+    """Latest date in the item's date string, undated items last.
+    Year-less dates (events) that would be well in the past roll over to next year."""
+    text = item.get("end_date_str") or item.get("closing_date") or ""
+    for match in reversed(list(_DATE_RE.finditer(text))):
+        day, month, year = match.groups()
+        for fmt in ("%d %B %Y", "%d %b %Y"):
+            try:
+                parsed = datetime.strptime(f"{day} {month} {year or date.today().year}", fmt).date()
+            except ValueError:
+                continue
+            if not year and parsed < date.today() - timedelta(days=60):
+                parsed = parsed.replace(year=parsed.year + 1)
+            return (0, parsed)
+    return (1, date.max)
+
+
 def export_to_map_csv(filename, document_data):
     """Export map data as csv"""
 
@@ -189,7 +207,7 @@ def export_to_map_csv(filename, document_data):
         writer = csv.writer(f)
         writer.writerow(csv_headers)
 
-        for item in document_data:
+        for item in sorted(document_data, key=_date_sort_key):
             if not item.get("address"):
                 print("ERROR no address", item)
                 continue
