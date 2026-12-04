@@ -353,8 +353,10 @@ def extract_case_id(path):
                 text = "\n".join((page.extract_text() or "") for page in pdf.pages[:3])
         except Exception:
             continue
-        if match := CASE_ID_RE.search(text):
-            return match.group()
+        # newspaper advert pages list many unrelated cases, a notice has exactly one
+        case_ids = set(CASE_ID_RE.findall(text))
+        if len(case_ids) == 1:
+            return case_ids.pop()
     match = CASE_ID_RE.search(read_email_body(path) or "")
     return match.group() if match else ""
 
@@ -408,7 +410,14 @@ def extract_latest_date_from_pdfs(path, max_pages=6):
     for pdf_file in Path(path).glob("*.pdf"):
         try:
             with pdfplumber.open(pdf_file) as pdf:
-                texts.append("\n".join((page.extract_text() or "") for page in pdf.pages[:max_pages]))
+                text = "\n".join((page.extract_text() or "") for page in pdf.pages[:max_pages])
+                # scanned pdfs (e.g. printed web pages for City property leases) have no text layer
+                if len(text.strip()) < 50:
+                    import pytesseract
+                    text = "\n".join(
+                        pytesseract.image_to_string(page.to_image(resolution=200).original) for page in pdf.pages[:2]
+                    )
+                texts.append(text)
         except Exception as e:
             print(f"{pdf_file}: WARNING - could not read pdf for dates: {e}")
     return extract_closing_date_from_text("\n".join(texts))

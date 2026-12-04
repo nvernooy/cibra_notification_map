@@ -24,7 +24,7 @@ CANDIDATE_DIR = "candidate_emails"
 # date from when to find emails
 cuttoff_year = 2026
 cuttoff_month = 11
-cuttoff_day = 15
+cuttoff_day = 20
 
 url = "https://api.hubapi.com/crm/v3/objects/emails"
 
