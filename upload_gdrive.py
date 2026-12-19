@@ -44,30 +44,27 @@ def authenticate(api="drive", version="v3"):
             print("Token is missing scopes - log in again in the browser")
             creds = None
 
-    # If there are no valid credentials, let the user log in
-    if not creds or not creds.valid:
-        if creds and creds.expired and creds.refresh_token:
-            try:
-                creds.refresh(Request())
-                # Save refreshed token
-                with open("token.pickle", "wb") as token:
-                    pickle.dump(creds, token)
-            except RefreshError as e:
-                print(f"Token expired - please rerun the script and log in again")
-                os.remove("token.pickle")
-                raise
-            except Exception as e:
-                print(f"Error refreshing token: {e}")
-                os.remove("token.pickle")
-                raise
-        else:
-            # This requires a browser
-            flow = InstalledAppFlow.from_client_secrets_file("credentials.json", SCOPES)
-            creds = flow.run_local_server(port=0)
-
-            # Save the credentials for the next run
+    if creds and not creds.valid and creds.expired and creds.refresh_token:
+        try:
+            creds.refresh(Request())
             with open("token.pickle", "wb") as token:
                 pickle.dump(creds, token)
+        except RefreshError as e:
+            print(f"Token expired or revoked ({e}) - log in again in the browser")
+            os.remove("token.pickle")
+            creds = None
+        except Exception as e:
+            print(f"Error refreshing token: {e}")
+            os.remove("token.pickle")
+            raise
+
+    if not creds or not creds.valid:
+        # This requires a browser
+        flow = InstalledAppFlow.from_client_secrets_file("credentials.json", SCOPES)
+        creds = flow.run_local_server(port=0)
+
+        with open("token.pickle", "wb") as token:
+            pickle.dump(creds, token)
 
     return build(api, version, credentials=creds)
 
